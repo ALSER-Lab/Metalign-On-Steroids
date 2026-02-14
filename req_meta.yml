@@ -1,4 +1,4 @@
-name: /home/users/ryadav8/WA/condaenv/Metalign_5
+name: Metalign
 channels:
   - bioconda
   - conda-forge
