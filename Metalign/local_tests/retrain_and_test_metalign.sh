@@ -9,7 +9,7 @@
 
 # requires bbmap: https://sourceforge.net/projects/bbmap/
 
-bbmapRandomReads="/home/users/ryadav8/WA/metagenomics/bbmap/randomreads.sh"
+bbmapRandomReads="$BBMAP_PATH"
 trainingFiles="training_files.txt"
 numThreads=8
 cmashBaseName="cmash_db_n1000_k60"
@@ -25,7 +25,7 @@ mockCommunity="mock_community.fa"
 echo "getting organism files"
 rm -rf organism_files 2> /dev/null
 mkdir organism_files
-find /home/users/ryadav8/WA/metagenomics/metalign/Metalign/data/organism_files/ -type f -name "*.fna.gz" | head -n 25 | xargs -I{} cp {} organism_files/
+find ${DATA_DIR}/organism_files/ -type f -name "*.fna.gz" | head -n 25 | xargs -I{} cp {} organism_files/
 
 # Pull off the taxonomy information
 echo "getting taxonomy"
@@ -35,7 +35,7 @@ for file in `find organism_files/ -type f -name "*.fna.gz"`
 do
   zcat ${file} | grep '>' | cut -d' ' -f1 | sed 's/>//g' >> headers.txt  # pull off accessions
 done
-LC_ALL=C grep -F -w -f headers.txt /home/users/ryadav8/WA/metagenomics/metalign/Metalign/data/db_info.txt > db_info.txt  # look for the taxonomy info
+LC_ALL=C grep -F -w -f headers.txt ${DATA_DIR}/db_info.txt > db_info.txt  # look for the taxonomy info
 rm headers.txt
 
 # store the names of the training files
@@ -46,12 +46,12 @@ find $fullPath -type f -name "*.fna.gz" > ${trainingFiles}
 # re-train CMash
 echo "re-training CMash"
 rm ${cmashDatabase} 2> /dev/null
-python /home/users/ryadav8/WA/condaenv/Metalign_5/bin/MakeStreamingDNADatabase.py ${trainingFiles} ${cmashDatabase} -n 1000 -k 60 #-v
+MakeStreamingDNADatabase.py ${trainingFiles} ${cmashDatabase} -n 1000 -k 60 #-v
 
 # make streaming pre-filter
 echo "making streaming pre-filter"
 rm ${prefilterName} 2> /dev/null
-python /home/users/ryadav8/WA/condaenv/Metalign_5/bin/MakeStreamingPrefilter.py ${cmashDatabase} ${prefilterName} 30-60-10
+MakeStreamingPrefilter.py ${cmashDatabase} ${prefilterName} 30-60-10
 
 # dump all the k-mers in the new training database
 echo "dumping training k-mers"
@@ -63,7 +63,7 @@ echo "running kmc"
 rm "${cmashBaseName}.kmc_pre" 2> /dev/null
 rm "${cmashBaseName}.kmc_suf" 2> /dev/null
 # count all the k-mers in the training database, -ci0 means include them all, -cs3 use small counters
-/home/users/ryadav8/WA/condaenv/Metalign_5/bin/kmc -v -k60 -fa -ci0 -cs3 -t"${numThreads}" -jlogsample ${cmashDump} "${cmashBaseName}_dump" .
+kmc -v -k60 -fa -ci0 -cs3 -t"${numThreads}" -jlogsample ${cmashDump} "${cmashBaseName}_dump" .
 
 
 # Next, make a silly mock community
