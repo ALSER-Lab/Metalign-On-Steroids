@@ -12,10 +12,11 @@ export BBMAP_PATH="${BASE_DIR}/bbmap/randomreads.sh"
 export FINAL_DATA_DIR="${REPO_DIR}/data"
 
 # --- RUN IDENTIFICATION & LOGGING SETUP ---
+TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
 mkdir -p "${BASE_DIR}/output"
-NEXT_ID=$(ls "${BASE_DIR}/output" 2>/dev/null | grep "Retrain_Testing_" | wc -l || true)
-NEXT_ID=$((NEXT_ID + 1))
-RUN_NAME="Retrain_Testing_${NEXT_ID}"
+NEXT_NUM=$(ls "${BASE_DIR}/output" 2>/dev/null | grep -E "^Retrain_Testing_" | wc -l || true)
+NEXT_NUM=$((NEXT_NUM + 1))
+RUN_NAME="Retrain_Testing_${NEXT_NUM}_${TIMESTAMP}"
 
 LOG_DIR="${BASE_DIR}/logs"
 mkdir -p "$LOG_DIR"
@@ -30,23 +31,55 @@ echo " Run ID: ${RUN_NAME}"
 echo " Log File: ${LOG_FILE}"
 echo "=========================================="
 
+# --- DYNAMIC HPC MODULE LOADER ---
+load_hpc_module() {
+    local tool_name=$1
+    shift
+    local module_list=("$@")
+    local loaded=false
+    for mod in "${module_list[@]}"; do
+        if module load "$mod" 2>/dev/null; then
+            echo " -> Successfully loaded $tool_name module: $mod"
+            loaded=true
+            break
+        fi
+    done
+    if [ "$loaded" = false ]; then
+        echo " -> WARNING: No module found for $tool_name. Assuming it is already in your PATH."
+    fi
+}
+
 # 1. Environment Activation & Pathing
-echo "[1/5] Activating Environment & Setting Paths..."
-module load miniconda3 jdk 2>/dev/null || true
+echo "[1/6] Activating Environment & Setting Paths..."
+load_hpc_module "Conda" miniconda3 anaconda3 miniconda anaconda miniconda/3
+load_hpc_module "Java" jdk java openjdk java/1.8.0 default-jre
+
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate "$ENV_DIR"
 
 export PATH="${ENV_DIR}/bin:$PATH"
 export PYTHONPATH="${ENV_DIR}/lib/python3.8/site-packages/CMash:${ENV_DIR}/lib/python3.8/site-packages:${REPO_DIR}:$PYTHONPATH"
 
-# 2. Execution of Retraining
-echo "[2/5] Running Retrain Script (Database Generation)..."
+# 2. Pre-flight Check: Ensure organism files exist
+echo "[2/6] Running Pre-flight Checks..."
+FILE_COUNT=$(ls -1q "${DATA_DIR}/organism_files/"*.fna.gz 2>/dev/null | wc -l || true)
+
+if [ "$FILE_COUNT" -eq 0 ]; then
+    echo " -> FATAL ERROR: No .fna.gz files found in ${DATA_DIR}/organism_files/"
+    echo " -> Stopping execution. Please run Stage 1 to fetch genomes."
+    exit 1
+else
+    echo " -> Found $FILE_COUNT organism files. Proceeding with retraining..."
+fi
+
+# 3. Execution of Retraining
+echo "[3/6] Running Retrain Script (Database Generation)..."
 cd "$TEST_DIR"
 chmod +x retrain_and_test_metalign.sh
 ./retrain_and_test_metalign.sh
 
-# 3. Dynamic Test Directory Setup
-echo "[3/5] Organizing Test Directories..."
+# 4. Dynamic Test Directory Setup
+echo "[4/6] Organizing Test Directories..."
 mkdir -p "${BASE_DIR}/temp/${RUN_NAME}"
 mkdir -p "${BASE_DIR}/input/${RUN_NAME}"
 mkdir -p "${BASE_DIR}/output/${RUN_NAME}"
@@ -62,19 +95,28 @@ if [ -f "${TEST_DIR}/mock_reference.fa" ]; then
     echo " -> Saved mock_reference.fa to output folder."
 fi
 
-# 4. Final Metalign Profiling
-echo "[4/5] Executing Metalign Profiling for ${RUN_NAME}..."
-cd "$REPO_DIR/scripts"
+# 5. Final Metalign Profiling
+echo "[5/6] Executing Metalign Profiling for ${RUN_NAME}..."
+cd "${REPO_DIR}/scripts"
 
 if [ -f "${BASE_DIR}/input/${RUN_NAME}/mock_community.fa" ]; then
-    python metalign.py --temp_dir "${BASE_DIR}/temp/${RUN_NAME}" "${BASE_DIR}/input/${RUN_NAME}/mock_community.fa" "${TEST_DIR}" --keep_temp_files --threads 16 --output "${BASE_DIR}/output/${RUN_NAME}/results.csv"
+    python metalign.py \
+        --temp_dir "${BASE_DIR}/temp/${RUN_NAME}" \
+        "${BASE_DIR}/input/${RUN_NAME}/mock_community.fa" \
+        "${TEST_DIR}" \
+        --keep_temp_files \
+        --threads 16 \
+        --output "${BASE_DIR}/output/${RUN_NAME}/results.csv"
 else
     echo " -> Skipping Metalign execution: Missing mock_community.fa input."
 fi
 
-# 5. Evaluation, Backup & Migration
-echo "[5/5] Evaluating Results..."
+# 6. Evaluation, Backup & Migration
+echo "[6/6] Evaluating Results..."
 RESULT_FILE="${BASE_DIR}/output/${RUN_NAME}/results.csv"
+
+# Give the OS 5 seconds to naturally flush any zombie file locks from Python
+sleep 5
 
 if [ -f "$RESULT_FILE" ]; then
     LINE_COUNT=$(wc -l < "$RESULT_FILE")
@@ -83,39 +125,38 @@ if [ -f "$RESULT_FILE" ]; then
         echo " -> SUCCESS: Found $LINE_COUNT lines in results. Validation passed!"
         echo " -> Executing backup and migration..."
         
-        # A. Move the retrained DB files (.h5, .bf)
-        mv "${TEST_DIR}/cmash_db_"* "${FINAL_DATA_DIR}/" 2>/dev/null || true
+        # A. Sync the retrained DB files (.h5, .bf)
+        echo "   ...Syncing database files"
+        rsync -a "${TEST_DIR}/"cmash_db_* "${FINAL_DATA_DIR}/" || true
         
-        # B. Create Timestamped Backup for Organism Files
-        TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
+        # B & C. Create Backup & Sync organisms to it
+        echo "   ...Backing up organisms"
         BACKUP_DIR="${DATA_DIR}/last_trained_organism_files_${TIMESTAMP}"
         mkdir -p "$BACKUP_DIR"
+        rsync -a "${DATA_DIR}/organism_files/" "$BACKUP_DIR/" || true
         
-        echo " -> Backing up current organisms to ${BACKUP_DIR}..."
-        cp "${DATA_DIR}/organism_files/"*.fna.gz "$BACKUP_DIR/" 2>/dev/null || true
-        
-        # C. Clear the Production Directory
-        echo " -> Wiping existing organism files in ${FINAL_DATA_DIR}/organism_files..."
+        # D. Sync organisms to Production
+        echo "   ...Deploying organisms to production"
         mkdir -p "${FINAL_DATA_DIR}/organism_files"
-        rm -rf "${FINAL_DATA_DIR}/organism_files"/*
+        rsync -a --delete "${DATA_DIR}/organism_files/" "${FINAL_DATA_DIR}/organism_files/" || true
         
-        # D. Move New Organism Files into Production
-        echo " -> Moving newly trained organisms to production..."
-        mv "${DATA_DIR}/organism_files/"*.fna.gz "${FINAL_DATA_DIR}/organism_files/" 2>/dev/null || true
+        # (db_info.txt is now downloaded directly to FINAL_DATA_DIR in Stage 1, so no move is needed here!)
         
-        # E. Copy Taxonomy Info
-        cp "${DATA_DIR}/db_info.txt" "${FINAL_DATA_DIR}/" 2>/dev/null || true
+        # E. Cleanup local_tests
+        echo "   ...Cleaning up local_tests"
+        for f in "${TEST_DIR}"/*; do
+            filename=$(basename "$f")
+            if [ "$filename" != "dump_kmers.py" ] && [ "$filename" != "README.md" ] && [ "$filename" != "retrain_and_test_metalign.sh" ]; then
+                rm -rf "$f"
+            fi
+        done
+            
+        # F. Empty the staging area (custom_data) for the next run
+        echo "   ...Resetting staging area"
+        rm -rf "${DATA_DIR}/organism_files/"*
         
+        echo " -> Cleanup complete. Staging area and local_tests are reset."
         echo " -> Database successfully migrated to ${FINAL_DATA_DIR}"
-        
-        # F. Cleanup local_tests
-        echo " -> Cleaning up ${TEST_DIR}..."
-        find "$TEST_DIR" -mindepth 1 -maxdepth 1 \
-            ! -name "dump_kmers.py" \
-            ! -name "README.md" \
-            ! -name "retrain_and_test_metalign.sh" \
-            -exec rm -rf {} +
-        echo " -> Cleanup complete. local_tests is reset."
         
     else
         echo " -> WARNING: Profiling results have 2 or fewer lines."
@@ -126,6 +167,6 @@ else
 fi
 
 echo "=========================================="
-echo " RETRAINING AND TESTING COMPLETE"
+echo " Retrain & Automated Testing COMPLETE"
 echo " Run Log Saved To: ${LOG_FILE}"
 echo "=========================================="
