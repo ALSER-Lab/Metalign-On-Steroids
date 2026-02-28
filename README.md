@@ -12,7 +12,7 @@ This pipeline automates the end-to-end process of environment setup, database re
 2. HPC Modules which should be available: Conda Module any one from miniconda3, anaconda3, miniconda, anaconda or miniconda and Java Module any one from jdk, java, openjdk, java/1.8.0 or default-jre.
 
 ## Directory Strucutre
-
+```
 Metalign_Auto/ \
 ├── bbmap/                      # Extracted BBMap toolkit (Auto-installed in Stage 1) \
 ├── custom_data/                # Staging area for new genomes & database backups \
@@ -27,8 +27,8 @@ Metalign_Auto/ \
 ├── Create_ENV_Get_DB_File.sh   # Stage 1: Setup & Data Acquisition \
 ├── Retrain_On_Custom_Data.sh   # Stage 2: Retrain & Automated Testing \
 ├── Profiling.sh                # Stage 3: Automated Profiling \
-└── req_meta.yml                # Conda environment definition \
-
+└── req_meta.yml                # Conda environment definition
+```
 ## Running the Pipeline
 
 The pipeline is split into three sequential stages. Each stage features automated timestamped logging, dynamic HPC module loading, and strict error handling.
