@@ -35,7 +35,7 @@ for file in `find organism_files/ -type f -name "*.fna.gz"`
 do
   zcat ${file} | grep '>' | cut -d' ' -f1 | sed 's/>//g' >> headers.txt  # pull off accessions
 done
-LC_ALL=C grep -F -w -f headers.txt ${DATA_DIR}/db_info.txt > db_info.txt  # look for the taxonomy info
+LC_ALL=C grep -F -w -f headers.txt ${REPO_DIR}/data/db_info.txt > db_info.txt  # look for the taxonomy info
 rm headers.txt
 
 # store the names of the training files
