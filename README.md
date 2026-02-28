@@ -48,9 +48,10 @@ This stage retrains the Metalign database using the genomes placed in the stagin
 
    ` Retrain_On_Custom_Data.sh `
 
-Once retraining is complete. Organisms files will be transferred to ` custom_data/last_trained_organism_files_(TimeStamp). `
-For Testing the input file will be found in the ` input/Retrain_Testing_(TimeStamp) `.
-The Testing results can be found in the ` output/Retrain_Testing_(TimeStamp) ` where the mock community present in input file can be seen in ` mock_reference.fa ` and profiling results from Metalign can be seen in ` results.csv `
+> [!NOTE]
+> Once retraining is complete. Organisms files will be transferred to ` custom_data/last_trained_organism_files_(TimeStamp). `
+> For Testing the input file will be found in the ` input/Retrain_Testing_(TimeStamp) `.
+> The Testing results can be found in the ` output/Retrain_Testing_(TimeStamp) ` where the mock community present in input file can be seen in ` mock_reference.fa ` and profiling results from Metalign can be seen in ` results.csv `
 
 ### Stage 3: Profiling
 This stage does profiling on the Retrained Metalign database.
