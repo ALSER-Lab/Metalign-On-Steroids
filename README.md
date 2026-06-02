@@ -108,12 +108,8 @@ If you wish to grade a legacy run or evaluate external data, you can run Stage 4
 ---
 
 > [!NOTE]
-> Upon successful completion, OPAL will generate a comprehensive benchmarking suite inside:
+> Upon successful completion, OPAL will generate a comprehensive benchmarking suite inside: ` output/OPAL_Eval_(TimeStamp)/ `
 >
-> ```text
-> output/OPAL_Eval_(TimeStamp)/
-> ```
->
-> Navigate to this folder and open `results.html` in any web browser to view interactive taxonomic bar charts, Shannon diversity graphs, and raw metric data such as Recall, Precision, F1-Score, and more.
+> Navigate to this folder and open ` results.html ` in any web browser to view interactive taxonomic bar charts, Shannon diversity graphs, and raw metric data such as Recall, Precision, F1-Score, and more.
 
 ---
