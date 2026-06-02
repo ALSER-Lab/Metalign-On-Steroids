@@ -73,5 +73,47 @@ This stage does profiling on the Retrained Metalign database.
 > [!NOTE]
 > Once profiling is complete FASTQ file will be transferred to ` input/Profiling_1_(TimeStamp) ` \
 > The profiling results can be found in the ` output/Profiling_1_(TimeStamp)/results.csv `
+> Auto-Trigger Feature: If you also place a CAMI Gold Standard .profile file in the input/ folder alongside your sequence file, Stage 3 will automatically detect it and instantly trigger Stage 4 to evaluate your results!
+
+---
+
+## Stage 4: OPAL Benchmarking & Evaluation
+This stage uses the OPAL assessment tool to mathematically grade the accuracy of Metalign's predictions against a known **Gold Standard** answer key.
+
+### Option A: Automated Event-Driven Execution
+
+If a `.profile` answer key is present in the `input/` folder during **Stage 3**, Stage 4 runs entirely automatically.
+
+You do not need to execute it manually.
+
+---
+
+### Option B: Manual / Standalone Execution
+
+If you wish to grade a legacy run or evaluate external data, you can run Stage 4 as a standalone CLI tool:
+
+```bash
+./Run_OPAL.sh -m <path_to_metalign_results.tsv> -g <path_to_gold_standard.profile>
+```
+---
+
+### Command Line Flags
+
+| Flag | Description |
+|---|---|
+| `-m`, `--metalign` | Path to the raw Metalign prediction results. |
+| `-g`, `--gold` | Path to the strict CAMI format answer key `.profile`. |
+| `-h`, `--help` | Displays the usage menu. |
+
+---
+
+> [!NOTE]
+> Upon successful completion, OPAL will generate a comprehensive benchmarking suite inside:
+>
+> ```text
+> output/OPAL_Eval_(TimeStamp)/
+> ```
+>
+> Navigate to this folder and open `results.html` in any web browser to view interactive taxonomic bar charts, Shannon diversity graphs, and raw metric data such as Recall, Precision, F1-Score, and more.
 
 ---
