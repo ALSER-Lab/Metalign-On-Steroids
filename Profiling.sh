@@ -48,10 +48,10 @@ load_hpc_module() {
     fi
 }
 
-echo "[1/5] Initializing HPC Environment..."
+echo "[1/4] Initializing HPC Environment..."
 load_hpc_module "Conda" miniconda3 anaconda3 miniconda anaconda miniconda/3
 
-echo "[2/5] Activating Conda Environment..."
+echo "[2/4] Activating Conda Environment..."
 CONDA_PROFILE="$(conda info --base)/etc/profile.d/conda.sh"
 if [ -f "$CONDA_PROFILE" ]; then
     source "$CONDA_PROFILE"
@@ -64,9 +64,12 @@ conda activate "$ENV_DIR"
 export PATH="${ENV_DIR}/bin:$PATH"
 export PYTHONPATH="${ENV_DIR}/lib/python3.8/site-packages/CMash:${ENV_DIR}/lib/python3.8/site-packages:${REPO_DIR}:$PYTHONPATH"
 
-echo "[3/5] Scanning ${INPUT_DIR_BASE} for sequence files..."
+echo "[3/4] Scanning ${INPUT_DIR_BASE} for files..."
 # Find the first loose sequence file in the base input directory
-ORIGINAL_INPUT=$(find "$INPUT_DIR_BASE" -maxdepth 1 -type f \( -name "*.fa" -o -name "*.fq" -o -name "*.fastq" \) | head -n 1)
+ORIGINAL_INPUT=$(find "$INPUT_DIR_BASE" -maxdepth 1 -type f \( -name "*.fa" -o -name "*.fq" -o -name "*.fastq" -o -name "*.fq.gz" -o -name "*.fastq.gz" \) | head -n 1)
+
+# Find if a corresponding Gold Standard profile exists
+GOLD_PROFILE=$(find "$INPUT_DIR_BASE" -maxdepth 1 -type f -name "*.profile" | head -n 1)
 
 if [ -z "$ORIGINAL_INPUT" ]; then
     echo " -> ERROR: No valid input file (.fa, .fq, .fastq) found in ${INPUT_DIR_BASE}."
@@ -74,33 +77,56 @@ if [ -z "$ORIGINAL_INPUT" ]; then
     exit 1
 fi
 
-echo " -> Found input file: $(basename "$ORIGINAL_INPUT")"
+echo " -> Found sequence file: $(basename "$ORIGINAL_INPUT")"
 
 # --- DIRECTORY SETUP ---
 INPUT_DIR="${INPUT_DIR_BASE}/${RUN_NAME}"
 OUTPUT_DIR="${BASE_DIR}/output/${RUN_NAME}"
 TEMP_DIR="${BASE_DIR}/temp/${RUN_NAME}"
 
-mkdir -p "$INPUT_DIR"
-mkdir -p "$OUTPUT_DIR"
-mkdir -p "$TEMP_DIR"
+mkdir -p "$INPUT_DIR" "$OUTPUT_DIR" "$TEMP_DIR"
 
-# Isolate input file to keep the hot folder clean
+# Isolate sequence file to keep the hot folder clean
 mv "$ORIGINAL_INPUT" "${INPUT_DIR}/"
 TARGET_INPUT="${INPUT_DIR}/$(basename "$ORIGINAL_INPUT")"
 
-echo "[4/5] Executing Metalign Profiling for ${RUN_NAME}..."
+# Isolate Gold Standard profile (if it exists)
+TARGET_PROFILE=""
+if [ -n "$GOLD_PROFILE" ]; then
+    mv "$GOLD_PROFILE" "${INPUT_DIR}/"
+    TARGET_PROFILE="${INPUT_DIR}/$(basename "$GOLD_PROFILE")"
+    echo " -> Found Gold Standard profile: $(basename "$TARGET_PROFILE")"
+fi
+
+echo "[4/4] Executing Metalign Profiling for ${RUN_NAME}..."
 # Navigating specifically to the scripts directory
 cd "${REPO_DIR}/scripts"
 
-python metalign.py --temp_dir "$TEMP_DIR" "$TARGET_INPUT" "${FINAL_DATA_DIR}" --keep_temp_files --threads 16 --output "${OUTPUT_DIR}/results.csv"
+RAW_OUTPUT="${OUTPUT_DIR}/results.tsv"
 
-echo "[5/5] Cleaning up temporary files..."
+python metalign.py --temp_dir "$TEMP_DIR" "$TARGET_INPUT" "${FINAL_DATA_DIR}" --keep_temp_files --threads 16 --output "$RAW_OUTPUT"
+
+echo " -> Cleaning up temporary files..."
 rm -rf "$TEMP_DIR"
 
-echo "=========================================="
-echo " PROFILING COMPLETE"
-echo " Input used: ${TARGET_INPUT}"
-echo " Results Saved To: ${OUTPUT_DIR}/results.csv"
-echo " Run Log Saved To: ${LOG_FILE}"
-echo "=========================================="
+# --- AUTO-TRIGGER LOGIC FOR STAGE 4 ---
+if [ -n "$TARGET_PROFILE" ] && [ -f "$TARGET_PROFILE" ]; then
+    echo "=========================================="
+    echo " OPAL EVALUATION TRIGGERED"
+    echo " -> Passing isolated files to Stage 4..."
+    
+    # Export the exact isolated paths to the Stage 4 script
+    export METALGN_OUTPUT="$RAW_OUTPUT"
+    export GOLD_STANDARD="$TARGET_PROFILE"
+    
+    # Trigger Stage 4
+    bash "${BASE_DIR}/Run_OPAL.sh"
+else
+    echo "=========================================="
+    echo " PROFILING COMPLETE"
+    echo " Input used: ${TARGET_INPUT}"
+    echo " Results Saved To: ${RAW_OUTPUT}"
+    echo " Run Log Saved To: ${LOG_FILE}"
+    echo " -> No .profile file found. Skipping Evaluation phase."
+    echo "=========================================="
+fi
