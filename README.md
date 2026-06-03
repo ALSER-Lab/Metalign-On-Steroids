@@ -40,11 +40,11 @@ Metalign_Auto/
 │   ├── fna_files/              # Sample .fna.gz genome files for Stage 2 retraining
 │   ├── example_gold_standard.profile      # Sample CAMI Gold Standard profile for Stage 4
 │   └── example_mock_community.fq          # Sample FASTQ file for Stage 3 profiling
-├── input/                      # "Hot Folder" for Stage 3 sequence inputs
+├── input/                      # "Hot Folder" for Stage 3 & 4 sequence inputs
 ├── logs/                       # Timestamped logs for all pipeline stages
 ├── Metalign/                   # The core Metalign repository & production data
 ├── Metalign_Env/               # Isolated Conda environment (Auto-managed)
-├── output/                     # Final profiling results (.csv)
+├── output/                     # Final profiling results (.tsv)
 ├── temp/                       # Temporary execution directories (Auto-cleaned)
 ├── Create_ENV_Get_DB_File.sh   # Stage 1: Setup & Data Acquisition
 ├── Retrain_On_Custom_Data.sh   # Stage 2: Retrain & Automated Testing
