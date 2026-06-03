@@ -5,21 +5,41 @@ This pipeline automates the end-to-end process of environment setup, database re
 
 ---
 
+## Table of Contents
+
+- [Automated Metalign Pipeline](#automated-metalign-pipeline)
+- [Pre-requisite for this Pipeline](#pre-requisite-for-this-pipeline)
+- [Directory Structure](#directory-structure)
+- [Running the Pipeline](#running-the-pipeline)
+  - [Stage 1: Setup](#stage-1-setup)
+  - [Stage 2: Retrain & Automated Validation](#stage-2-retrain--automated-validation)
+  - [Stage 3: Profiling](#stage-3-profiling)
+  - [Stage 4: OPAL Benchmarking & Evaluation](#stage-4-opal-benchmarking--evaluation)
+    - [Option A: Automated Event-Driven Execution](#option-a-automated-event-driven-execution)
+    - [Option B: Manual / Standalone Execution](#option-b-manual--standalone-execution)
+    - [Command Line Flags](#command-line-flags)
+- [Example Run](#example-run)
+
+
 # Pre-requisite for this Pipeline
 
 1. Operating System: Designed for Linux/Unix environments, specifically SLURM-based HPC clusters.
 
-2. HPC Modules which should be available: Conda Module any one from miniconda3, anaconda3, miniconda, anaconda or miniconda and Java Module any one from jdk, java, openjdk, java/1.8.0 or default-jre.
+2. HPC Modules which should be available: Conda Module any one from miniconda3, anaconda3, miniconda or anaconda and Java Module any one from jdk, java, openjdk, java/1.8.0 or default-jre.
 
 ---
 
-# Directory Strucutre
+# Directory Structure
 ```
 Metalign_Auto/
 ├── bbmap/                      # Extracted BBMap toolkit (Auto-installed in Stage 1)
 ├── custom_data/                # Staging area for new genomes & database backups
 │   ├── organism_files/         # Drop your new .fna.gz genomes here before Stage 2
 │   └── last_trained_.../       # Automated backups of previous database states
+├── example/                    # Example input data for an example run
+│   ├── fna_files/              # Sample .fna.gz genome files for Stage 2 retraining
+│   ├── example_gold_standard.profile      # Sample CAMI Gold Standard profile for Stage 4
+│   └── example_mock_community.fq          # Sample FASTQ file for Stage 3 profiling
 ├── input/                      # "Hot Folder" for Stage 3 sequence inputs
 ├── logs/                       # Timestamped logs for all pipeline stages
 ├── Metalign/                   # The core Metalign repository & production data
@@ -29,8 +49,10 @@ Metalign_Auto/
 ├── Create_ENV_Get_DB_File.sh   # Stage 1: Setup & Data Acquisition
 ├── Retrain_On_Custom_Data.sh   # Stage 2: Retrain & Automated Testing
 ├── Profiling.sh                # Stage 3: Automated Profiling
+├── Run_OPAL.sh                 # Stage 4: OPAL Benchmarking & Evaluation
 └── req_meta.yml                # Conda environment definition
 ```
+
 ---
 # Running the Pipeline
 
@@ -48,9 +70,9 @@ Run the following script for Stage 1
 ---
 
 ## Stage 2: Retrain & Automated Validation
-This stage retrains the Metalign database using the genomes placed in the staging area, strictly validates the build, and migrapes it to production.
+This stage retrains the Metalign database using the genomes placed in the staging area, strictly validates the build, and migrates it to production.
 
-1. Place the organisms file on which Metalign needs to be retrained in ` custom_data/orgnism_files ` file should be in ` .fna.gz ` format
+1. Place the organisms file on which Metalign needs to be retrained in ` custom_data/organism_files ` file should be in ` .fna.gz ` format
 2. Run the following script to Retrain and Test Metalign
 
    ` Retrain_On_Custom_Data.sh `
@@ -111,5 +133,34 @@ If you wish to grade a legacy run or evaluate external data, you can run Stage 4
 > Upon successful completion, OPAL will generate a comprehensive benchmarking suite inside: ` output/OPAL_Eval_(TimeStamp)/ `
 >
 > Navigate to this folder and open ` results.html ` in any web browser to view interactive taxonomic bar charts, Shannon diversity graphs, and raw metric data such as Recall, Precision, F1-Score, and more.
+
+---
+
+
+# Example Run
+
+The repository includes an `example/` directory that can be used to test the pipeline before running it on custom data.
+
+```
+example/
+├── fna_files/                         # Example .fna.gz genome files
+├── example_gold_standard.profile      # Sample CAMI Gold Standard profile
+└── example_mock_community.fq          # Sample FASTQ file
+```
+
+The `example/fna_files/` directory contains sample genome files that can be copied into `custom_data/organism_files/` before running **Stage 2**.
+
+```bash
+cp example/fna_files/*.fna.gz custom_data/organism_files/
+```
+
+The example FASTQ and Gold Standard profile files can be copied into the `input/` directory before running **Stage 3**.
+
+```bash
+cp example/example_mock_community.fq input/
+cp example/example_gold_standard.profile input/
+```
+
+When both files are present in `input/`, **Stage 3** will run profiling and automatically trigger **Stage 4** OPAL benchmarking.
 
 ---
