@@ -25,7 +25,7 @@ mockCommunity="mock_community.fa"
 echo "getting organism files"
 rm -rf organism_files 2> /dev/null
 mkdir organism_files
-find ${DATA_DIR}/organism_files/ -type f -name "*.fna.gz" | head -n 25 | xargs -I{} cp {} organism_files/
+find ${DATA_DIR}/organism_files/ -type f -name "*.fna.gz" | xargs -I{} cp {} organism_files/
 
 # Pull off the taxonomy information
 echo "getting taxonomy"
