@@ -35,7 +35,7 @@ Metalign_Auto/
 ├── bbmap/                      # Extracted BBMap toolkit (Auto-installed in Stage 1)
 ├── custom_data/                # Staging area for new genomes & database backups
 │   ├── organism_files/         # Drop your new .fna.gz genomes here before Stage 2
-│   └── last_trained_.../       # Automated backups of previous database states
+│   └── last_trained_<TS>.txt   # Per-run manifest: list of genomes trained in each run
 ├── example/                    # Example input data for an example run
 │   ├── fna_files/              # Sample .fna.gz genome files for Stage 2 retraining
 │   ├── example_gold_standard.profile      # Sample CAMI Gold Standard profile for Stage 4
@@ -56,7 +56,7 @@ Metalign_Auto/
 ---
 # Running the Pipeline
 
-The pipeline is split into three sequential stages. Each stage features automated timestamped logging, dynamic HPC module loading, and strict error handling.
+The pipeline is split into four sequential stages. Each stage features automated timestamped logging, dynamic HPC module loading, and strict error handling.
 
 ---
 
@@ -78,7 +78,7 @@ This stage retrains the Metalign database using the genomes placed in the stagin
    ` Retrain_On_Custom_Data.sh `
 
 > [!NOTE]
-> Once retraining is complete. Organisms files will be transferred to ` custom_data/last_trained_organism_files_(TimeStamp). ` \
+> Once retraining is complete, a manifest listing the trained genomes is written to ` custom_data/last_trained_(TimeStamp).txt ` (the genome files themselves are deployed to production under ` Metalign/data/organism_files/ `, and ` Metalign/data/trained_manifest.txt ` records the current live set). \
 > For Testing the input file will be found in the ` input/Retrain_Testing_(TimeStamp) `. \
 > The Testing results can be found in the ` output/Retrain_Testing_(TimeStamp) ` where the mock community present in input file can be seen in ` mock_reference.fa ` and profiling results from Metalign can be seen in ` results.csv `
 
