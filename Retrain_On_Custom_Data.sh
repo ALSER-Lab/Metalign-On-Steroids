@@ -10,6 +10,7 @@ export DATA_DIR="${BASE_DIR}/custom_data"
 export TEST_DIR="${REPO_DIR}/local_tests"
 export BBMAP_PATH="${BASE_DIR}/bbmap/randomreads.sh"
 export FINAL_DATA_DIR="${REPO_DIR}/data"
+export NUM_THREADS=${SLURM_CPUS_PER_TASK:-$(nproc 2>/dev/null || echo 16)}
 
 # --- RUN IDENTIFICATION & LOGGING SETUP ---
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
@@ -105,7 +106,7 @@ if [ -f "${BASE_DIR}/input/${RUN_NAME}/mock_community.fa" ]; then
         "${BASE_DIR}/input/${RUN_NAME}/mock_community.fa" \
         "${TEST_DIR}" \
         --keep_temp_files \
-        --threads 16 \
+        --threads $NUM_THREADS \
         --output "${BASE_DIR}/output/${RUN_NAME}/results.csv"
 else
     echo " -> Skipping Metalign execution: Missing mock_community.fa input."
