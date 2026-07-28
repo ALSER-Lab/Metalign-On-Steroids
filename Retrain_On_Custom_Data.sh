@@ -130,16 +130,23 @@ if [ -f "$RESULT_FILE" ]; then
         echo "   ...Syncing database files"
         rsync -a "${TEST_DIR}/"cmash_db_* "${FINAL_DATA_DIR}/" || true
         
-        # B & C. Create Backup & Sync organisms to it
-        echo "   ...Backing up organisms"
-        BACKUP_DIR="${DATA_DIR}/last_trained_organism_files_${TIMESTAMP}"
-        mkdir -p "$BACKUP_DIR"
-        rsync -a "${DATA_DIR}/organism_files/" "$BACKUP_DIR/" || true
+        # B. Record the trained-organism set as a lightweight MANIFEST (replaces the old
+        #    bulky per-run full-copy backup). The genomes already live in production and are
+        #    all re-fetchable from NCBI by their taxid filenames, so a name list is enough
+        #    for an audit trail -- and it saves tens of GB per run.
+        echo "   ...Recording trained-organism manifest"
+        MANIFEST="${DATA_DIR}/last_trained_${TIMESTAMP}.txt"
+        ( cd "${DATA_DIR}/organism_files" && ls -1 *.fna.gz 2>/dev/null ) > "$MANIFEST" || true
+        MANIFEST_COUNT=$(wc -l < "$MANIFEST" 2>/dev/null | tr -d ' ')
+        echo "   -> Manifest: ${MANIFEST_COUNT:-0} organisms -> ${MANIFEST}"
         
-        # D. Sync organisms to Production
+        # C. Sync organisms to Production
         echo "   ...Deploying organisms to production"
         mkdir -p "${FINAL_DATA_DIR}/organism_files"
         rsync -a --delete "${DATA_DIR}/organism_files/" "${FINAL_DATA_DIR}/organism_files/" || true
+        
+        # D. Record what the LIVE production DB is now trained on (overwritten each run).
+        ( cd "${FINAL_DATA_DIR}/organism_files" && ls -1 *.fna.gz 2>/dev/null ) > "${FINAL_DATA_DIR}/trained_manifest.txt" || true
         
         # (db_info.txt is now downloaded directly to FINAL_DATA_DIR in Stage 1, so no move is needed here!)
         
