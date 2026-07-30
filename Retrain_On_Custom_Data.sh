@@ -63,7 +63,9 @@ export PYTHONPATH="${ENV_DIR}/lib/python3.8/site-packages/CMash:${ENV_DIR}/lib/p
 
 # 2. Pre-flight Check: Ensure organism files exist
 echo "[2/6] Running Pre-flight Checks..."
-FILE_COUNT=$(ls -1q "${DATA_DIR}/organism_files/"*.fna.gz 2>/dev/null | wc -l || true)
+# NOTE: use find, not a *.fna.gz glob -- at ~200k files a glob exceeds ARG_MAX
+# ("Argument list too long") and would falsely report 0 files.
+FILE_COUNT=$(find "${DATA_DIR}/organism_files" -maxdepth 1 -type f -name '*.fna.gz' 2>/dev/null | wc -l || true)
 
 if [ "$FILE_COUNT" -eq 0 ]; then
     echo " -> FATAL ERROR: No .fna.gz files found in ${DATA_DIR}/organism_files/"
@@ -136,7 +138,8 @@ if [ -f "$RESULT_FILE" ]; then
         #    for an audit trail -- and it saves tens of GB per run.
         echo "   ...Recording trained-organism manifest"
         MANIFEST="${DATA_DIR}/last_trained_${TIMESTAMP}.txt"
-        ( cd "${DATA_DIR}/organism_files" && ls -1 *.fna.gz 2>/dev/null ) > "$MANIFEST" || true
+        # find (not a glob) -- ARG_MAX-safe at ~200k files. -printf '%f' = basename only.
+        find "${DATA_DIR}/organism_files" -maxdepth 1 -type f -name '*.fna.gz' -printf '%f\n' 2>/dev/null | sort > "$MANIFEST" || true
         MANIFEST_COUNT=$(wc -l < "$MANIFEST" 2>/dev/null | tr -d ' ')
         echo "   -> Manifest: ${MANIFEST_COUNT:-0} organisms -> ${MANIFEST}"
         
@@ -146,7 +149,7 @@ if [ -f "$RESULT_FILE" ]; then
         rsync -a --delete "${DATA_DIR}/organism_files/" "${FINAL_DATA_DIR}/organism_files/" || true
         
         # D. Record what the LIVE production DB is now trained on (overwritten each run).
-        ( cd "${FINAL_DATA_DIR}/organism_files" && ls -1 *.fna.gz 2>/dev/null ) > "${FINAL_DATA_DIR}/trained_manifest.txt" || true
+        find "${FINAL_DATA_DIR}/organism_files" -maxdepth 1 -type f -name '*.fna.gz' -printf '%f\n' 2>/dev/null | sort > "${FINAL_DATA_DIR}/trained_manifest.txt" || true
         
         # (db_info.txt is now downloaded directly to FINAL_DATA_DIR in Stage 1, so no move is needed here!)
         
@@ -160,8 +163,9 @@ if [ -f "$RESULT_FILE" ]; then
         done
             
         # F. Empty the staging area (custom_data) for the next run
+        # find -delete (not rm glob) -- ARG_MAX-safe at ~200k files.
         echo "   ...Resetting staging area"
-        rm -rf "${DATA_DIR}/organism_files/"*
+        find "${DATA_DIR}/organism_files" -mindepth 1 -delete
         
         echo " -> Cleanup complete. Staging area and local_tests are reset."
         echo " -> Database successfully migrated to ${FINAL_DATA_DIR}"
