@@ -1,5 +1,6 @@
 #! /usr/bin/env python
-import argparse, os, subprocess, sys, time
+import argparse, gzip, os, subprocess, sys, time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 
 
 start = time.time()  # start a program timer
@@ -261,7 +262,9 @@ def map_and_process(args, instream, acc2info, taxid2info):
 		if tot_rds == 0:
 			sys.exit('No reads mapped. Aborting...')
 		taxids2abs['Unmapped'][1] = taxids2abs['Unmapped'][0] / float(tot_rds)
-	return taxids2abs, multimapped, low_mem_mmap
+	# tot_rds is returned so the parallel path can recompute the GLOBAL Unmapped fraction
+	# after merging shards (the per-shard value above is overwritten in the merge).
+	return taxids2abs, multimapped, low_mem_mmap, tot_rds
 
 
 # Assign multimapped reads to specific organisms via proportional method,
@@ -399,37 +402,320 @@ def tree_results_cami(args, taxids2abs):
 	return clades2abs
 
 
+# ---------------------------------------------------------------------------
+#  PARALLEL MAP+PROFILE (pathway A): shard the reads, map+process each shard in
+#  parallel against a shared index, then merge. Exact two-pass reduction --
+#  per-read decisions are independent, unique counts add, multimapped lists
+#  concatenate, and the global resolve runs once on the merge -- so the result
+#  is identical to the serial path (modulo float-summation order, far below the
+#  5-decimal output precision). Falls back to serial on any error.
+# ---------------------------------------------------------------------------
+
+_W_ARGS = None
+_W_ACC2INFO = None
+_W_TAX2INFO = None
+
+
+def _worker_init(args, acc2info, tax2info):
+	global _W_ARGS, _W_ACC2INFO, _W_TAX2INFO
+	_W_ARGS, _W_ACC2INFO, _W_TAX2INFO = args, acc2info, tax2info
+
+
+def _idx_size(db):
+	try:
+		rb = os.path.getsize(db)
+	except OSError:
+		rb = 0
+	return str(max(4 * 1024 ** 3, rb + 1024 ** 3))
+
+
+def _avail_mem_gb():
+	m = os.getenv('SLURM_MEM_PER_NODE')
+	if m and m.isdigit():
+		return int(m) / 1024.0
+	try:
+		with open('/proc/meminfo') as f:
+			for line in f:
+				if line.startswith('MemAvailable:'):
+					return int(line.split()[1]) / (1024 * 1024)
+	except Exception:
+		pass
+	return 8.0
+
+
+def _decide_shards(args):
+	# Each shard runs its own minimap2, which holds the whole index in RAM (~2x the
+	# reference size). Cap the shard count so the concurrent indexes fit the memory
+	# budget, and by --threads. METALIGN_PROFILE_SHARDS overrides for manual tuning.
+	env = os.getenv('METALIGN_PROFILE_SHARDS')
+	if env and env.isdigit() and int(env) > 0:
+		return max(1, min(int(env), int(args.threads)))
+	if int(args.threads) <= 1:
+		return 1
+	try:
+		ref_gb = os.path.getsize(args.db) / 1e9
+	except OSError:
+		ref_gb = 4.0
+	# Each shard's minimap2 holds the FULL single-part index resident (single-part is
+	# required for correctness). Observed footprint ~6-7x the reference fasta size, so on
+	# 128 GB with an ~8 GB reference only ~2 shards fit. Cap accordingly; more RAM (or the
+	# METALIGN_PROFILE_SHARDS override) unlocks more shards.
+	est_footprint_gb = max(8.0, ref_gb * 6.0)
+	mem_cap = max(1, int(0.80 * _avail_mem_gb() / est_footprint_gb))
+	return max(1, min(int(args.threads), mem_cap, 16))
+
+
+def _split_reads(infile, input_type, n_shards, temp_dir):
+	# Decompress once and round-robin whole records into n_shards plaintext files.
+	# Records stay intact; reads are mapped single-end, so each is independent.
+	lines_per_rec = 4 if input_type == 'fastq' else 2
+	opener = gzip.open if infile.endswith('.gz') else open
+	shard_paths = [temp_dir + 'reads_shard_%03d.fq' % i for i in range(n_shards)]
+	fhs = [open(p, 'w') for p in shard_paths]
+	try:
+		with opener(infile, 'rt') as inf:
+			rec, idx = [], 0
+			for line in inf:
+				rec.append(line)
+				if len(rec) == lines_per_rec:
+					fhs[idx % n_shards].writelines(rec)
+					rec = []
+					idx += 1
+	finally:
+		for fh in fhs:
+			fh.close()
+	return shard_paths
+
+
+def _map_shard(shard_fq, mmi, idx_size, mm_threads):
+	# Worker: map one read shard against the shared index and process the stream.
+	args, acc2info, tax2info = _W_ARGS, _W_ACC2INFO, _W_TAX2INFO
+	mapper = subprocess.Popen(['minimap2', '-ax', 'sr', '-I', idx_size, '-t', str(mm_threads),
+		'-2', '-n1', '--secondary=yes', mmi, shard_fq], stdout=subprocess.PIPE, bufsize=1)
+	instream = iter(mapper.stdout.readline, "")
+	result = map_and_process(args, instream, acc2info, tax2info)
+	mapper.stdout.close()
+	mapper.wait()
+	return result  # (taxids2abs, multimapped, low_mem_mmap, tot_rds)
+
+
+def _merge_partials(partials, tax2info):
+	# Exact reduction: sum unique reads/bases, concatenate multimapped, sum low_mem,
+	# recompute the GLOBAL Unmapped fraction from summed hits / summed reads.
+	taxids2abs, multimapped, low_mem = {}, [], {}
+	tot_rds, unmapped_hits = 0, 0.0
+	for sh_abs, sh_multi, sh_low, sh_tot in partials:
+		tot_rds += sh_tot
+		if 'Unmapped' in sh_abs:
+			unmapped_hits += sh_abs['Unmapped'][0]
+		for tax, val in sh_abs.items():
+			if tax == 'Unmapped':
+				continue
+			if tax in taxids2abs:
+				taxids2abs[tax][0] += val[0]
+				taxids2abs[tax][1] += val[1]
+			else:
+				taxids2abs[tax] = list(val)
+		multimapped.extend(sh_multi)
+		for tax, c in sh_low.items():
+			low_mem[tax] = low_mem.get(tax, 0) + c
+	frac = (unmapped_hits / float(tot_rds)) if tot_rds else 0.0
+	taxids2abs['Unmapped'] = [unmapped_hits, frac] + list(tax2info['Unmapped'])
+	return taxids2abs, multimapped, low_mem
+
+
+def _map_serial(args, infile, acc2info, tax2info):
+	if args.input_type == 'sam':
+		instream = open(infile, 'r')
+		res = map_and_process(args, instream, acc2info, tax2info)
+		instream.close()
+	else:
+		mapper = subprocess.Popen(['minimap2', '-ax', 'sr', '-I', _idx_size(args.db),
+			'-t', str(args.threads), '-2', '-n1', '--secondary=yes', args.db, infile],
+			stdout=subprocess.PIPE, bufsize=1)
+		instream = iter(mapper.stdout.readline, "")
+		res = map_and_process(args, instream, acc2info, tax2info)
+		mapper.stdout.close()
+		mapper.wait()
+	taxids2abs, multimapped, low_mem, _tot = res
+	return taxids2abs, multimapped, low_mem
+
+
+def _map_parallel(args, infile, acc2info, tax2info, n_shards):
+	idx_size = _idx_size(args.db)
+	mmi = args.db + '.mmi'
+	# build the shared single-part index ONCE so shards don't each rebuild it
+	subprocess.run(['minimap2', '-x', 'sr', '-I', idx_size, '-d', mmi, args.db],
+		stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+	shard_files = _split_reads(infile, args.input_type, n_shards, args.temp_dir)
+	mm_threads = max(1, int(args.threads) // n_shards)
+	partials = []
+	try:
+		with ProcessPoolExecutor(max_workers=n_shards, initializer=_worker_init,
+				initargs=(args, acc2info, tax2info)) as pool:
+			futs = [pool.submit(_map_shard, sf, mmi, idx_size, mm_threads) for sf in shard_files]
+			for fut in as_completed(futs):
+				partials.append(fut.result())
+	finally:
+		for sf in shard_files:
+			try:
+				os.remove(sf)
+			except OSError:
+				pass
+		try:
+			os.remove(mmi)
+		except OSError:
+			pass
+	return _merge_partials(partials, tax2info)
+
+
+# ---------------------------------------------------------------------------
+#  F1 FAN-OUT: one minimap2 (all threads, single-part index) streams SAM to a
+#  light dispatcher that groups lines by read and round-robins WHOLE reads to N
+#  worker processes, each running map_and_process on its slice. No pre-split of
+#  the reads and no duplicated index -- the single-threaded consumer (the real
+#  bottleneck) is parallelized N-way while the mapping stays identical to the
+#  serial path. Partials merge with the same exact reduction as the shard path.
+#  Serial fallback on any error; force serial with METALIGN_PROFILE_MODE=serial.
+# ---------------------------------------------------------------------------
+
+def _fanout_worker(in_q, out_q):
+	# Runs in a forked child: reads batches of raw SAM bytes (each batch holds
+	# only WHOLE reads), feeds them to map_and_process, returns its partial.
+	args, acc2info, tax2info = _W_ARGS, _W_ACC2INFO, _W_TAX2INFO
+	def gen():
+		while True:
+			blob = in_q.get()
+			if blob is None:  # sentinel: no more batches
+				return
+			for ln in blob.splitlines(keepends=True):
+				yield ln
+	try:
+		out_q.put(map_and_process(args, gen(), acc2info, tax2info))
+	except Exception as e:
+		out_q.put(('__ERROR__', '%s: %s' % (type(e).__name__, e)))
+
+
+def _map_fanout(args, infile, acc2info, tax2info):
+	import multiprocessing as mp
+	# Map the reference FASTA directly (single in-RAM index, identical to the
+	# serial path). Do NOT pre-build a .mmi: there is only ONE minimap2 here, so
+	# a shared prebuilt index buys nothing, and its ~28 GB write+reread stalls
+	# badly on a contended filesystem.
+	idx_size = _idx_size(args.db)
+
+	n_workers = int(os.getenv('METALIGN_PROFILE_WORKERS') or 0)
+	if n_workers <= 0:
+		n_workers = max(2, min(int(args.threads) // 2, 16))
+	mm_threads = max(1, int(args.threads) - n_workers)
+	print(' -> [map_and_profile] fan-out: 1 minimap2 (-t %d) -> %d consumers'
+		% (mm_threads, n_workers), flush=True)
+
+	# Share args/acc2info/tax2info with children via fork (copy-on-write) rather
+	# than pickling the big dbinfo dicts into every worker.
+	_worker_init(args, acc2info, tax2info)
+	ctx = mp.get_context('fork')
+	in_qs = [ctx.Queue(maxsize=8) for _ in range(n_workers)]
+	out_q = ctx.Queue()
+	workers = [ctx.Process(target=_fanout_worker, args=(in_qs[i], out_q))
+		for i in range(n_workers)]
+	for w in workers:
+		w.start()
+
+	mapper = subprocess.Popen(['minimap2', '-ax', 'sr', '-I', idx_size,
+		'-t', str(mm_threads), '-2', '-n1', '--secondary=yes', args.db, infile],
+		stdout=subprocess.PIPE)
+	BATCH_BYTES = 4 * 1024 * 1024
+	bufs = [[] for _ in range(n_workers)]
+	sizes = [0] * n_workers
+	rr, cur_name, cur_worker = 0, None, 0
+	partials = []
+	try:
+		readline = mapper.stdout.readline
+		for line in iter(readline, b''):
+			if line[:1] == b'@':  # SAM header -- map_and_process skips these anyway
+				continue
+			i = line.find(b'\t')
+			name = line if i < 0 else line[:i]
+			if name != cur_name:  # first line of a new read -> route the whole read
+				cur_name = name
+				cur_worker = rr % n_workers
+				rr += 1
+				# flush this worker's completed reads if its batch is large; cut
+				# only at a read boundary so a read never splits across batches
+				if sizes[cur_worker] >= BATCH_BYTES:
+					in_qs[cur_worker].put(b''.join(bufs[cur_worker]))
+					bufs[cur_worker] = []
+					sizes[cur_worker] = 0
+			bufs[cur_worker].append(line)
+			sizes[cur_worker] += len(line)
+		# final flush + one sentinel per worker
+		for i in range(n_workers):
+			if bufs[i]:
+				in_qs[i].put(b''.join(bufs[i]))
+			in_qs[i].put(None)
+		mapper.stdout.close()
+		rc = mapper.wait()
+		if rc != 0:
+			raise RuntimeError('minimap2 exited with code %d' % rc)
+		# drain results BEFORE joining (a worker cannot exit until its queued
+		# result is consumed -- joining first would deadlock)
+		for _ in range(n_workers):
+			r = out_q.get()
+			if isinstance(r, tuple) and len(r) == 2 and r[0] == '__ERROR__':
+				raise RuntimeError('fan-out worker failed: ' + r[1])
+			partials.append(r)
+		for w in workers:
+			w.join()
+	finally:
+		for w in workers:
+			if w.is_alive():
+				w.terminate()
+	return _merge_partials(partials, tax2info)
+
+
 # Processes uniquely-mapped reads, then estimates abundances using
 #  	uniquely-mapped abundances and multimapped read information
 def compute_abundances(args, infile, acc2info, tax2info):
-	# taxids and higher clades to abundances, and multimapped reads dict
-	taxids2abs, clades2abs, multimapped, low_mem_mmap = {}, [], {}, {}
-	# run mapping and process to get uniq map abundances & multimapped reads
-	#taxids2abs, multimapped = map_and_process(args, infile, acc2info, tax2info)
+	_t_map = time.time()
+	# Mapping strategy: 'fanout' (default, F1), 'shard' (pathway A), or 'serial'.
+	# METALIGN_PROFILE_MODE=serial is the instant kill-switch / rollback path.
+	mode = (os.getenv('METALIGN_PROFILE_MODE') or 'fanout').strip().lower()
+	if args.input_type == 'sam' or int(args.threads) <= 1:
+		mode = 'serial'
+	label = mode
+	try:
+		if mode == 'serial':
+			taxids2abs, multimapped, low_mem_mmap = _map_serial(args, infile, acc2info, tax2info)
+		elif mode == 'shard':
+			n_sh = _decide_shards(args)
+			if n_sh <= 1:
+				label = 'serial'
+				taxids2abs, multimapped, low_mem_mmap = _map_serial(args, infile, acc2info, tax2info)
+			else:
+				label = 'shard x%d' % n_sh
+				taxids2abs, multimapped, low_mem_mmap = _map_parallel(args, infile, acc2info, tax2info, n_sh)
+		else:  # 'fanout' (default) or any unrecognized value
+			label = 'fanout'
+			taxids2abs, multimapped, low_mem_mmap = _map_fanout(args, infile, acc2info, tax2info)
+	except Exception as e:  # never let an accelerated path fail a run
+		print(' -> [map_and_profile] %s path failed (%s: %s); falling back to serial.'
+			% (label, type(e).__name__, e), flush=True)
+		label = 'serial (fallback)'
+		taxids2abs, multimapped, low_mem_mmap = _map_serial(args, infile, acc2info, tax2info)
+	print(' -> [map_and_profile] minimap2 mapping + read processing [%s]: %.1fs'
+		% (label, time.time() - _t_map), flush=True)
 
-	if args.input_type == 'sam': # input stream from sam file
-		instream = open(infile, 'r')
-	else:  # run minimap2 and stream its output as input
-		mapper = subprocess.Popen(['minimap2', '-ax',
-			'sr', '-t', str(args.threads), '-2', '-n' '1', '--secondary=yes',
-			args.db, infile], stdout=subprocess.PIPE, bufsize=1)
-		instream = iter(mapper.stdout.readline, "")
-	taxids2abs, multimapped, low_mem_mmap = map_and_process(args,
-		instream, acc2info, tax2info)
-	if args.input_type == 'sam':
-		instream.close()
-	else:
-		mapper.stdout.close()
-		mapper.wait()
+	_t_ab = time.time()
 	if len(multimapped) > 0:
 		multimapped = preprocess_multimapped(args, multimapped, taxids2abs)
-
 	# filter out organisms below the read cutoff set by the user, if applicable
-	taxids2abs = {k:v for k,v in taxids2abs.items() if v[0] > args.read_cutoff}
+	taxids2abs = {k: v for k, v in taxids2abs.items() if v[0] > args.read_cutoff}
 	if len(multimapped) > 0 or len(low_mem_mmap) > 0:
-		taxids2abs = resolve_multi_prop(args, taxids2abs,
-			multimapped, low_mem_mmap, tax2info)
+		taxids2abs = resolve_multi_prop(args, taxids2abs, multimapped, low_mem_mmap, tax2info)
 	results = tree_results_cami(args, taxids2abs)
+	print(' -> [map_and_profile] abundance estimation: %.1fs'
+		% (time.time() - _t_ab), flush=True)
 	return results
 
 

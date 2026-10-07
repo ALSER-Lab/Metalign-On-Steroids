@@ -212,6 +212,28 @@ def get_linux_shard_dir(base_metalign_dir):
     print(f"[SYSTEM] Defaulting to standard disk storage for shards: {fallback_dir}")
     return fallback_dir, False
 
+def pick_scratch(needed_bytes):
+    """
+    Choose a directory for a transient file: /dev/shm (RAM) when it comfortably holds
+    `needed_bytes`, otherwise the standard on-disk temp dir. Adaptive and infra-independent
+    -- fast where a RAM disk exists and fits, correct everywhere else. Returns (dir, in_ram).
+
+    Crucially, /dev/shm is tmpfs (RAM), so what it holds is charged to this job's cgroup.
+    `shutil.disk_usage` reports node-level free space, which ignores a Slurm/container --mem
+    cap -- so we ALSO require the file to fit within a safe fraction of the memory budget.
+    That keeps a big transient off the RAM disk on a tight allocation (it goes to disk),
+    while still using RAM freely on a roomy one.
+    """
+    if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
+        try:
+            budget_bytes = get_memory_budget_gb() * (1024 ** 3)
+            shm_free = shutil.disk_usage("/dev/shm").free
+            if shm_free > int(needed_bytes * 1.3) and needed_bytes < 0.40 * budget_bytes:
+                return "/dev/shm", True
+        except OSError:
+            pass
+    return tempfile.gettempdir(), False
+
 def sketch_genome_chunk(args):
     """
     Worker task operating on a CHUNK of genomes rather than a single file.
@@ -338,7 +360,7 @@ def _prefilter_shard_worker(args):
     return shard_path
 
 
-def build_prefilter_parallel(tst_file, out_bf, k_range, cores):
+def build_prefilter_parallel(tst_file, out_bf, k_range, cores, mem_fraction=0.70, force_disk=False):
     """
     Drop-in parallel replacement for CMash's single-threaded MakeStreamingPrefilter.py.
 
@@ -350,6 +372,10 @@ def build_prefilter_parallel(tst_file, out_bf, k_range, cores):
     Runs on HPC and standalone alike: the concurrent-shard count is capped to fit the
     memory budget (respecting any cgroup/Slurm --mem limit), and scratch spills to disk
     when /dev/shm is too small.
+
+    `mem_fraction` and `force_disk` let the caller step *down* on retry (the OOM-degrade
+    ladder in main): a smaller fraction runs fewer concurrent filters, and force_disk keeps
+    the full-size partials off the RAM disk entirely.
     """
     import marisa_trie as mt
 
@@ -369,22 +395,23 @@ def build_prefilter_parallel(tst_file, out_bf, k_range, cores):
 
     # --- Memory-aware concurrency: cap #concurrent full-size filters to fit the budget. ---
     # Each live shard costs one full-size partial filter (in scratch) plus ~256 MB of worker
-    # slack. Use 70% of the budget for concurrent shards, leaving room for the merge
-    # accumulator, the numpy read buffer, and OS/other-phase overhead. An explicit env
+    # slack. Use `mem_fraction` of the budget for concurrent shards, leaving room for the
+    # merge accumulator, the numpy read buffer, and OS/other-phase overhead. An explicit env
     # override (METALIGN_PREFILTER_SHARDS) always wins for users who know their host.
     budget_bytes = get_memory_budget_gb() * (1024**3)
     per_shard_bytes = filter_bytes + (256 << 20)
-    max_by_mem = max(1, int((budget_bytes * 0.70) // per_shard_bytes))
+    max_by_mem = max(1, int((budget_bytes * mem_fraction) // per_shard_bytes))
     env_shards = os.getenv("METALIGN_PREFILTER_SHARDS")
     if env_shards and env_shards.isdigit() and int(env_shards) > 0:
         n_shards = max(1, min(int(env_shards), int(cores), total))
     else:
         n_shards = max(1, min(int(cores), total, max_by_mem))
 
-    # --- Scratch routing: prefer /dev/shm, but only if it can actually hold the partials. ---
+    # --- Scratch routing: prefer /dev/shm, but only if it can hold the partials (and the
+    #     caller hasn't forced disk on an OOM-degrade retry). ---
     needed_scratch = filter_bytes * n_shards
     pf_base = tempfile.gettempdir()
-    if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
+    if not force_disk and os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
         try:
             if shutil.disk_usage("/dev/shm").free > int(needed_scratch * 1.3):
                 pf_base = "/dev/shm"
@@ -394,7 +421,7 @@ def build_prefilter_parallel(tst_file, out_bf, k_range, cores):
 
     print(f" -> Prefilter: {total:,} TST keys | num_elements={num_elements:,} | "
           f"~{filter_bytes / (1024**2):.0f} MB/shard | budget {budget_bytes / (1024**3):.0f} GB | "
-          f"{n_shards} shards (cores={int(cores)}, mem-cap={max_by_mem}) | scratch={pf_base}")
+          f"{n_shards} shards (cores={int(cores)}, mem-cap={max_by_mem}, frac={mem_fraction}) | scratch={pf_base}")
 
     # Partition the key-ID space [0, total) into n_shards contiguous ranges (order is
     # irrelevant -- a Bloom union is commutative).
@@ -586,8 +613,23 @@ def main():
     prefilter_bf = f"{db_base}_30-60-10.bf"
 
     # A. Inlined HDF5 Fusion
+    # HARDENING: fusion writes ~200k small HDF5 groups into the master file. On a contended
+    # shared filesystem that meltdown once cost 4.8 h (Run 15). So we build the master in
+    # /dev/shm (RAM) when it fits -- contention-immune -- then move it to disk as ONE
+    # sequential copy. Falls back to writing straight to disk when the RAM disk is too small.
     t_fuse = time.time()
-    fuse_h5_shards(shards_dir, master_h5)
+    try:
+        shard_bytes = sum(os.path.getsize(p) for p in glob.glob(os.path.join(shards_dir, "*.h5")))
+    except OSError:
+        shard_bytes = 0
+    fuse_scratch, fuse_in_ram = pick_scratch(shard_bytes)
+    if fuse_in_ram:
+        tmp_master = os.path.join(fuse_scratch, f".fuse_{os.getpid()}_{master_h5}")
+        fuse_h5_shards(shards_dir, tmp_master)
+        print(f" -> Moving master DB from RAM disk to {master_h5}...")
+        shutil.move(tmp_master, master_h5)  # single sequential shm->disk copy
+    else:
+        fuse_h5_shards(shards_dir, master_h5)
     print(f" -> Fusion completed in {time.time() - t_fuse:.1f}s.")
 
     # B. Finalize TST (Self-Healing Generation via PATH resolution)
@@ -621,46 +663,71 @@ def main():
     prefilter_k_range = list(range(30, 61, 10))
     t_pf = time.time()
     print(" -> Executing: Generating Probabilistic Bloom Prefilter (.bf) [parallel]...")
-    try:
-        build_prefilter_parallel(tst_file, prefilter_bf, prefilter_k_range, cores)
-        print(f"    ...done in {time.time() - t_pf:.1f}s (Generating Probabilistic Bloom Prefilter (.bf) [parallel])")
-    except Exception as e:
-        # Safety net: never let a prefilter hiccup waste a full retrain. Fall back to the
-        # single-threaded CMash tool, which is slow (~12 min) but battle-tested.
-        print(f" -> [WARN] Parallel prefilter failed ({type(e).__name__}: {e}).")
-        print(" -> Falling back to serial MakeStreamingPrefilter.py...")
+    # OOM-DEGRADE LADDER: an OOM kills a worker as an uncatchable SIGKILL -> BrokenProcessPool.
+    # We can't catch it inside the worker, but the (small) parent survives and retries with a
+    # smaller footprint: fewer concurrent full-size filters + partials forced onto disk. Each
+    # rung uses less memory; if even 1-shard-on-disk fails, we fall back to serial CMash.
+    prefilter_ok = False
+    ladder = [
+        dict(mem_fraction=0.70, force_disk=False),  # fast path (RAM disk)
+        dict(mem_fraction=0.45, force_disk=True),   # fewer shards, on disk
+        dict(mem_fraction=0.25, force_disk=True),
+        dict(mem_fraction=0.10, force_disk=True),   # ~1 shard, on disk
+    ]
+    for attempt, opts in enumerate(ladder, 1):
+        try:
+            build_prefilter_parallel(tst_file, prefilter_bf, prefilter_k_range, cores, **opts)
+            prefilter_ok = True
+            print(f"    ...done in {time.time() - t_pf:.1f}s (Bloom Prefilter, attempt {attempt}/{len(ladder)})")
+            break
+        except Exception as e:
+            print(f" -> [WARN] Prefilter attempt {attempt}/{len(ladder)} failed "
+                  f"({type(e).__name__}: {e}).")
+            if attempt < len(ladder):
+                print(" -> Retrying with fewer concurrent shards + on-disk scratch...")
+
+    if not prefilter_ok:
+        # Last resort: single-threaded CMash tool -- slow (~12 min) but battle-tested.
+        print(" -> All parallel attempts exhausted. Falling back to serial MakeStreamingPrefilter.py...")
         run_shell(
             f"MakeStreamingPrefilter.py {master_h5} {prefilter_bf} 30-60-10",
             "Generating Probabilistic Bloom Prefilter (.bf) [serial fallback]"
         )
 
-    # D. Unpack K-mers (Calls high-speed buffered dump_kmers.py)
+    # D. Unpack K-mers (streaming dump_kmers.py). HARDENING: route the transient ~15 GB ASCII
+    # dump through /dev/shm when it fits, so both the dump write and the KMC read stay off a
+    # contended shared filesystem. Falls back to disk automatically when the RAM disk is small.
+    dump_est = len(genomes) * 80 * 1024   # ~73 KB/genome measured, + margin
+    dump_dir, dump_in_ram = pick_scratch(dump_est)
+    dump_fasta_path = os.path.join(dump_dir, dump_fasta)
     run_shell(
-        f"python {args.scripts_dir}/dump_kmers.py {master_h5} {dump_fasta}",
+        f"python {args.scripts_dir}/dump_kmers.py {master_h5} {dump_fasta_path}",
         "Unpacking 60-mers to raw ASCII FASTA via dump_kmers.py"
     )
 
-    # OPTIMIZATION 4: Dynamic KMC Memory Scaling & Scratch Routing
-    avail_ram_gb = get_available_ram_gb()
-    # Dynamically allocate 80% of free system RAM to KMC (maintaining a 4GB minimum floor)
-    kmc_ram_flag = f"-m{max(4, int(avail_ram_gb * 0.8))}"
+    # OPTIMIZATION 4: KMC Memory Scaling & Scratch Routing
+    # Use the BUDGET (min of node RAM, cgroup, Slurm --mem), NOT node-level free RAM -- else
+    # KMC could be told to use more than the cgroup allows and get OOM-killed. KMC is an
+    # external-memory algorithm: given a smaller ceiling, it spills to disk instead of dying.
+    budget_ram_gb = get_memory_budget_gb()
+    kmc_ram_flag = f"-m{max(4, int(budget_ram_gb * 0.7))}"
     kmc_tmp_dir = os.getenv("SLURM_TMPDIR", tempfile.gettempdir())
-    
+
     print(f" -> Configuring KMC: Allocating {kmc_ram_flag.replace('-m','')}GB RAM | Local Scratch: {kmc_tmp_dir}")
 
     # E. KMC Binary Indexing
     run_shell(
-        f"kmc -v -k60 -fa -ci0 -cs3 {kmc_ram_flag} -t{cores} -jlogsample {dump_fasta} {db_base}_dump {kmc_tmp_dir}",
+        f"kmc -v -k60 -fa -ci0 -cs3 {kmc_ram_flag} -t{cores} -jlogsample {dump_fasta_path} {db_base}_dump {kmc_tmp_dir}",
         "Compiling High-Speed Binary K-mer Lookup Tables (KMC)"
     )
 
     # -------------------------------------------------------------
     # 4. AUTOMATED STORAGE & RAM DISK CLEANUP
     # -------------------------------------------------------------
-    # Purge intermediate ASCII text dump immediately to reclaim 20-40 GB of network storage
-    if os.path.exists(dump_fasta):
-        os.remove(dump_fasta)
-        print(f" -> Reclaimed storage space: Deleted intermediate ASCII dump ({dump_fasta})")
+    # Purge intermediate ASCII text dump immediately to reclaim 15-40 GB (RAM or disk)
+    if os.path.exists(dump_fasta_path):
+        os.remove(dump_fasta_path)
+        print(f" -> Reclaimed storage space: Deleted intermediate ASCII dump ({dump_fasta_path})")
         
     # If shards were written to physical RAM (/dev/shm), wipe memory clean before process exit
     if is_in_ram and os.path.exists(shards_dir):

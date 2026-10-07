@@ -1,5 +1,6 @@
 #! /usr/bin/env python
-import argparse, math, os, subprocess, sys, tempfile
+import argparse, math, os, shutil, subprocess, sys, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
 
 
 def select_parseargs():    # handle user arguments
@@ -47,8 +48,14 @@ def run_kmc_steps(args):
 	else:
 		type_arg = '-fa'
 
+	# KMC on the reads is I/O- and memory-bound, not compute-bound: at 64 threads under the
+	# default 12 GB budget it starves each thread and REGRESSES (measured 599s@16t -> 777s@64t).
+	# Cap its thread count to a moderate value so it stays near its sweet spot regardless of
+	# the overall --threads (minimap2 and the reference build still use all cores).
+	kmc_threads = min(int(args.threads), 16)
+
 	subprocess.Popen(['kmc', '-v', '-k60', type_arg, '-ci2', '-cs3',
-		'-t' + str(args.threads), '-jlog_sample', args.reads,
+		'-t' + str(kmc_threads), '-jlog_sample', args.reads,
 		args.temp_dir + 'reads_60mers', args.temp_dir]).wait()
 
 	subprocess.Popen(['kmc_tools', 'simple', db_60mers_loc,
@@ -96,13 +103,43 @@ def run_cmash_and_cutoff(args, taxid2info):
 	return organisms_to_include
 
 
+def _decompress_chunk(chunk_idx, chunk_paths, temp_dir):
+	# Decompress one chunk of selected genomes into a private shard file (parallel-safe:
+	# each worker writes its own file, so there is no concurrent-append corruption).
+	shard = temp_dir + 'cmashed_db.part_%05d.fna' % chunk_idx
+	with open(shard, 'wb') as out:
+		for p in chunk_paths:
+			try:
+				subprocess.run(['zcat', p], stdout=out, check=False)
+			except Exception:
+				pass
+	return shard
+
+
 def make_db_and_dbinfo(args, organisms_to_include, taxid2info):
-	open(args.db, 'w').close()  # clear cmash results; no longer needed
-	with(open(args.db, 'a')) as outfile:
-		for organism in organisms_to_include:
-			organism_fname = args.db_dir + organism
-			# write organisms to full db via cat to append-mode file handler
-			subprocess.Popen(['zcat', organism_fname], stdout=outfile).wait()
+	# Build the minimap2 reference by decompressing the selected genomes. The original code
+	# ran one `zcat`.wait() per organism -- fully serial, which dominated profiling when many
+	# organisms are selected (each read off the shared filesystem). Here we decompress in
+	# parallel across args.threads workers into shard files, then concatenate them. Order is
+	# irrelevant to the reference, so the resulting set of sequences is identical.
+	nworkers = max(1, int(getattr(args, 'threads', 4)))
+	paths = [args.db_dir + organism for organism in organisms_to_include]
+
+	if not paths:
+		open(args.db, 'w').close()
+	else:
+		chunk = (len(paths) + nworkers - 1) // nworkers
+		payloads = [(i // chunk, paths[i:i + chunk], args.temp_dir)
+					for i in range(0, len(paths), chunk)]
+		with ThreadPoolExecutor(max_workers=nworkers) as pool:
+			shard_files = list(pool.map(lambda p: _decompress_chunk(*p), payloads))
+		# concatenate shard files into the final reference, then remove them
+		with open(args.db, 'wb') as outfile:
+			for shard in sorted(shard_files):
+				if os.path.exists(shard):
+					with open(shard, 'rb') as sf:
+						shutil.copyfileobj(sf, outfile)
+					os.remove(shard)
 
 	with(open(args.dbinfo_out, 'w')) as outfile:
 		# write header lines
@@ -154,9 +191,17 @@ def select_main(args = None):
 
 	taxid2info = read_dbinfo(args)
 	if args.cmash_results == 'NONE':
+		_t = time.time()
 		run_kmc_steps(args)
+		print(' -> [select_db] KMC on reads: %.1fs' % (time.time() - _t), flush=True)
+	_t = time.time()
 	organisms_to_include = run_cmash_and_cutoff(args, taxid2info)
+	print(' -> [select_db] CMash query + cutoff: %.1fs (%d organisms selected)'
+		% (time.time() - _t, len(organisms_to_include)), flush=True)
+	_t = time.time()
 	make_db_and_dbinfo(args, organisms_to_include, taxid2info)
+	print(' -> [select_db] Built cmashed_db reference (parallel, %d threads): %.1fs'
+		% (max(1, int(getattr(args, 'threads', 4))), time.time() - _t), flush=True)
 
 	if not args.keep_temp_files and args.cmash_results == 'NONE':
 		subprocess.Popen(['rm', args.temp_dir + 'reads_60mers.kmc_pre',

@@ -7,6 +7,10 @@ export ENV_DIR="${BASE_DIR}/Metalign_Env"
 export REPO_DIR="${BASE_DIR}/Metalign"
 export FINAL_DATA_DIR="${REPO_DIR}/data"
 INPUT_DIR_BASE="${BASE_DIR}/input"
+# Use the full Slurm allocation (falls back to nproc, then 16) instead of a hardcoded 16.
+# metalign.py passes this to KMC and minimap2 -- which were previously capped at 16 cores
+# even on a 64-core node, leaving profiling running at quarter capacity.
+export NUM_THREADS=${SLURM_CPUS_PER_TASK:-$(nproc 2>/dev/null || echo 16)}
 
 mkdir -p "$INPUT_DIR_BASE"
 
@@ -98,13 +102,13 @@ if [ -n "$GOLD_PROFILE" ]; then
     echo " -> Found Gold Standard profile: $(basename "$TARGET_PROFILE")"
 fi
 
-echo "[4/4] Executing Metalign Profiling for ${RUN_NAME}..."
+echo "[4/4] Executing Metalign Profiling for ${RUN_NAME} on ${NUM_THREADS} cores..."
 # Navigating specifically to the scripts directory
 cd "${REPO_DIR}/scripts"
 
 RAW_OUTPUT="${OUTPUT_DIR}/results.tsv"
 
-python metalign.py --temp_dir "$TEMP_DIR" "$TARGET_INPUT" "${FINAL_DATA_DIR}" --keep_temp_files --threads 16 --output "$RAW_OUTPUT"
+python metalign.py --temp_dir "$TEMP_DIR" "$TARGET_INPUT" "${FINAL_DATA_DIR}" --keep_temp_files --threads "$NUM_THREADS" --output "$RAW_OUTPUT"
 
 echo " -> Cleaning up temporary files..."
 rm -rf "$TEMP_DIR"

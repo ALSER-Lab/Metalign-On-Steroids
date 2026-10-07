@@ -75,6 +75,24 @@ else
     echo " -> Found $FILE_COUNT organism files. Proceeding with retraining..."
 fi
 
+# Disk pre-flight: fail fast (in seconds) rather than dying hours in on a full volume.
+# Only the DIFFERENT-filesystem case needs a full copy of the input; a same-FS deploy is a
+# rename and needs no extra space.
+INPUT_KB=$(du -sk "${DATA_DIR}/organism_files" 2>/dev/null | cut -f1 || echo 0)
+STAGE_FS=$(df -P "${DATA_DIR}/organism_files" 2>/dev/null | awk 'NR==2{print $1}')
+PROD_FS=$(df -P "${FINAL_DATA_DIR}" 2>/dev/null | awk 'NR==2{print $1}')
+PROD_FREE_KB=$(df -Pk "${FINAL_DATA_DIR}" 2>/dev/null | awk 'NR==2{print $4}')
+if [ -n "$PROD_FREE_KB" ] && [ "$STAGE_FS" != "$PROD_FS" ]; then
+    NEED_KB=$(( INPUT_KB * 11 / 10 ))   # input + 10% for the cross-FS production copy
+    if [ "$PROD_FREE_KB" -lt "$NEED_KB" ]; then
+        echo " -> FATAL: production volume (${FINAL_DATA_DIR}) has ~$(( PROD_FREE_KB/1024/1024 )) GB free,"
+        echo "    but needs ~$(( NEED_KB/1024/1024 )) GB to copy ~$(( INPUT_KB/1024/1024 )) GB of genomes across filesystems."
+        echo " -> Free up space, or put custom_data and Metalign/data on the SAME filesystem (enables an instant rename)."
+        exit 1
+    fi
+fi
+echo " -> Disk pre-flight OK (input ~$(( INPUT_KB/1024/1024 )) GB; production free ~$(( ${PROD_FREE_KB:-0}/1024/1024 )) GB)."
+
 # 3. Execution of Retraining
 echo "[3/6] Running Retrain Script (Database Generation)..."
 cd "$TEST_DIR"
@@ -128,9 +146,24 @@ if [ -f "$RESULT_FILE" ]; then
         echo " -> SUCCESS: Found $LINE_COUNT lines in results. Validation passed!"
         echo " -> Executing backup and migration..."
         
-        # A. Sync the retrained DB files (.h5, .bf)
+        # Portable same-filesystem test, shared by the DB-file (A) and organism-file (C) deploys.
+        same_fs() { [ "$(df -P "$1" 2>/dev/null | awk 'NR==2{print $1}')" = "$(df -P "$2" 2>/dev/null | awk 'NR==2{print $1}')" ]; }
+
+        # A. Deploy the retrained DB files (cmash_db_*: .h5 .tst .bf .bf.desc .kmc_pre .kmc_suf)
+        #    to production -- ADAPTIVE: same filesystem -> instant rename (mv), else rsync copy.
+        #    A move is equivalent to a copy here (these files live only transiently in
+        #    local_tests, which is wiped in step E) and it's instant on a same-FS layout.
         echo "   ...Syncing database files"
+        mkdir -p "${FINAL_DATA_DIR}"
+        if same_fs "${TEST_DIR}" "${FINAL_DATA_DIR}"; then
+            echo "   -> Same filesystem: moving DB files via instant rename."
+            for f in "${TEST_DIR}/"cmash_db_*; do
+                [ -e "$f" ] && mv -f "$f" "${FINAL_DATA_DIR}/" || true
+            done
+        else
+            echo "   -> Different filesystem: copying DB files via rsync."
         rsync -a "${TEST_DIR}/"cmash_db_* "${FINAL_DATA_DIR}/" || true
+        fi
         
         # B. Record the trained-organism set as a lightweight MANIFEST (replaces the old
         #    bulky per-run full-copy backup). The genomes already live in production and are
@@ -143,10 +176,37 @@ if [ -f "$RESULT_FILE" ]; then
         MANIFEST_COUNT=$(wc -l < "$MANIFEST" 2>/dev/null | tr -d ' ')
         echo "   -> Manifest: ${MANIFEST_COUNT:-0} organisms -> ${MANIFEST}"
         
-        # C. Sync organisms to Production
+        # C. Deploy organisms to production -- ADAPTIVE & infra-independent:
+        #      same filesystem  -> instant rename (mv): zero bytes copied, contention-immune
+        #      different FS      -> rsync copy: portable fallback, always correct
+        #    (Same-FS is the default for a standard checkout; the rename also sidesteps the
+        #     shared-FS contention that made a 238 GB copy take hours.)
         echo "   ...Deploying organisms to production"
+        mkdir -p "${FINAL_DATA_DIR}"
+
+        deployed=false
+        if same_fs "${DATA_DIR}/organism_files" "${FINAL_DATA_DIR}"; then
+            echo "   -> Same filesystem: deploying via instant rename."
+            rm -rf "${FINAL_DATA_DIR}/organism_files.old" 2>/dev/null || true
+            if [ -e "${FINAL_DATA_DIR}/organism_files" ]; then
+                mv "${FINAL_DATA_DIR}/organism_files" "${FINAL_DATA_DIR}/organism_files.old" || true
+            fi
+            if mv "${DATA_DIR}/organism_files" "${FINAL_DATA_DIR}/organism_files"; then
+                mkdir -p "${DATA_DIR}/organism_files"                       # recreate empty staging
+                rm -rf "${FINAL_DATA_DIR}/organism_files.old" 2>/dev/null &  # drop old set in background
+                deployed=true
+            else
+                # Rename unexpectedly failed -- restore old set and fall through to rsync.
+                [ -e "${FINAL_DATA_DIR}/organism_files.old" ] && \
+                    mv "${FINAL_DATA_DIR}/organism_files.old" "${FINAL_DATA_DIR}/organism_files" 2>/dev/null || true
+            fi
+        fi
+
+        if [ "$deployed" = false ]; then
+            echo "   -> Different filesystem (or rename unavailable): deploying via rsync copy."
         mkdir -p "${FINAL_DATA_DIR}/organism_files"
         rsync -a --delete "${DATA_DIR}/organism_files/" "${FINAL_DATA_DIR}/organism_files/" || true
+        fi
         
         # D. Record what the LIVE production DB is now trained on (overwritten each run).
         find "${FINAL_DATA_DIR}/organism_files" -maxdepth 1 -type f -name '*.fna.gz' -printf '%f\n' 2>/dev/null | sort > "${FINAL_DATA_DIR}/trained_manifest.txt" || true
