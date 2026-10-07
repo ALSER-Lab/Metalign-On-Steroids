@@ -596,18 +596,37 @@ def _fanout_worker(in_q, out_q):
 		out_q.put(('__ERROR__', '%s: %s' % (type(e).__name__, e)))
 
 
-def _map_fanout(args, infile, acc2info, tax2info):
+def _fanout_plan(args):
+	# Decide whether fan-out fits in RAM and how many consumers to run, so the
+	# same code is safe on an 8 GB laptop and fast on a big node. Returns
+	# (n_workers, mm_threads); n_workers <= 1 signals "fall back to serial" --
+	# the single in-RAM minimap2 index is already tight and the extra worker
+	# processes would tip a small machine into OOM.
+	avail = _avail_mem_gb()
+	try:
+		ref_gb = os.path.getsize(args.db) / 1e9
+	except OSError:
+		ref_gb = 0.0
+	est_index_gb = max(2.0, ref_gb * 7.0)  # single minimap2 in-RAM index peak
+	if est_index_gb > 0.85 * avail:
+		return 1, 0  # index alone is tight -> serial has the smallest footprint
+	want = int(os.getenv('METALIGN_PROFILE_WORKERS') or 0)
+	if want <= 0:
+		want = max(2, min(int(args.threads) // 2, 16))
+	# cap consumers so the index + ~1.5 GB/worker stays within 85% of RAM
+	mem_cap = max(1, int((0.85 * avail - est_index_gb) / 1.5))
+	n_workers = max(1, min(want, mem_cap, int(args.threads)))
+	mm_threads = max(1, int(args.threads) - n_workers)
+	return n_workers, mm_threads
+
+
+def _map_fanout(args, infile, acc2info, tax2info, n_workers, mm_threads):
 	import multiprocessing as mp
 	# Map the reference FASTA directly (single in-RAM index, identical to the
 	# serial path). Do NOT pre-build a .mmi: there is only ONE minimap2 here, so
 	# a shared prebuilt index buys nothing, and its ~28 GB write+reread stalls
 	# badly on a contended filesystem.
 	idx_size = _idx_size(args.db)
-
-	n_workers = int(os.getenv('METALIGN_PROFILE_WORKERS') or 0)
-	if n_workers <= 0:
-		n_workers = max(2, min(int(args.threads) // 2, 16))
-	mm_threads = max(1, int(args.threads) - n_workers)
 	print(' -> [map_and_profile] fan-out: 1 minimap2 (-t %d) -> %d consumers'
 		% (mm_threads, n_workers), flush=True)
 
@@ -683,6 +702,13 @@ def compute_abundances(args, infile, acc2info, tax2info):
 	mode = (os.getenv('METALIGN_PROFILE_MODE') or 'fanout').strip().lower()
 	if args.input_type == 'sam' or int(args.threads) <= 1:
 		mode = 'serial'
+	fo_workers, fo_mm = 0, 0
+	if mode == 'fanout':
+		fo_workers, fo_mm = _fanout_plan(args)
+		if fo_workers <= 1:  # not enough RAM for extra consumers -> serial
+			print(' -> [map_and_profile] limited RAM (~%.0f GB) for this reference; '
+				'using serial mapping.' % _avail_mem_gb(), flush=True)
+			mode = 'serial'
 	label = mode
 	try:
 		if mode == 'serial':
@@ -697,7 +723,7 @@ def compute_abundances(args, infile, acc2info, tax2info):
 				taxids2abs, multimapped, low_mem_mmap = _map_parallel(args, infile, acc2info, tax2info, n_sh)
 		else:  # 'fanout' (default) or any unrecognized value
 			label = 'fanout'
-			taxids2abs, multimapped, low_mem_mmap = _map_fanout(args, infile, acc2info, tax2info)
+			taxids2abs, multimapped, low_mem_mmap = _map_fanout(args, infile, acc2info, tax2info, fo_workers, fo_mm)
 	except Exception as e:  # never let an accelerated path fail a run
 		print(' -> [map_and_profile] %s path failed (%s: %s); falling back to serial.'
 			% (label, type(e).__name__, e), flush=True)
