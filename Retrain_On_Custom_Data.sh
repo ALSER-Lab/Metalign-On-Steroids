@@ -97,7 +97,75 @@ echo " -> Disk pre-flight OK (input ~$(( INPUT_KB/1024/1024 )) GB; production fr
 echo "[3/6] Running Retrain Script (Database Generation)..."
 cd "$TEST_DIR"
 chmod +x retrain_and_test_metalign.sh
-./retrain_and_test_metalign.sh
+
+# Instrumentation. retrain_and_test_metalign.sh is NOT modified: per-stage
+# timings are derived by timestamping the stage markers it already echoes, and
+# /usr/bin/time -v supplies wall clock and peak RSS for the whole process tree
+# (peak RSS is the number to watch on a memory-tight box). Timestamping prefers
+# bash's printf %(...)T (fork-free); on bash < 4.2 it falls back to date(1).
+RETRAIN_METRICS="${LOG_DIR}/${RUN_NAME}_retrain_metrics.txt"
+RETRAIN_TRACE="${LOG_DIR}/${RUN_NAME}_retrain_trace.tsv"
+: > "$RETRAIN_TRACE"
+echo " -> Peak RSS / wall clock -> ${RETRAIN_METRICS}"
+echo " -> Timestamped stage trace -> ${RETRAIN_TRACE}"
+
+# Probe for GNU time specifically: BSD/busybox time has no -v, and invoking it
+# would take the retrain run down with it. An array avoids relying on word
+# splitting of an unquoted variable.
+TIME_CMD=()
+if /usr/bin/time -v true >/dev/null 2>&1; then
+    TIME_CMD=(/usr/bin/time -v -o "$RETRAIN_METRICS")
+else
+    echo " -> WARNING: GNU 'time -v' unavailable; peak RSS will not be recorded."
+    echo " -> Wall-clock timing is unaffected."
+fi
+
+if printf -v _probe '%(%s)T' -1 2>/dev/null; then TS_FAST=1; else TS_FAST=0; fi
+
+RETRAIN_START=$(date +%s)
+set +e
+"${TIME_CMD[@]}" ./retrain_and_test_metalign.sh 2>&1 \
+  | while IFS= read -r line; do
+        if [ "$TS_FAST" = 1 ]; then
+            printf -v _hms '%(%H:%M:%S)T' -1
+            printf -v _ts  '%(%s)T'       -1
+        else
+            _hms=$(date +%H:%M:%S); _ts=$(date +%s)
+        fi
+        printf '[%s] %s\n' "$_hms" "$line"
+        printf '%s\t%s\n' "$_ts" "$line" >&3
+    done 3>>"$RETRAIN_TRACE"
+RETRAIN_RC=${PIPESTATUS[0]}
+set -e
+RETRAIN_ELAPSED=$(( $(date +%s) - RETRAIN_START ))
+
+echo " -> Retrain script exited ${RETRAIN_RC} after ${RETRAIN_ELAPSED}s ($(( RETRAIN_ELAPSED / 60 )) min)."
+if [ "$RETRAIN_RC" -ne 0 ]; then
+    echo " -> WARNING: non-zero exit from the retrain script."
+fi
+echo " -> NOTE: retrain_and_test_metalign.sh runs with 'set -e' commented out,"
+echo " -> so exit 0 does NOT prove every stage succeeded. Check the trace below"
+echo " -> and scan the log for errors before recording a benchmark number."
+
+# Per-stage wall time, derived from the markers the script already prints.
+if [ -s "$RETRAIN_TRACE" ]; then
+    echo " -> Per-stage wall time:"
+    LC_ALL=C awk -F'\t' '
+        $2 == "getting organism files"      || $2 == "getting taxonomy" ||
+        $2 == "re-training CMash"           || $2 == "making streaming pre-filter" ||
+        $2 == "dumping training k-mers"     || $2 == "running kmc" ||
+        $2 == "mock community organisms:" {
+            if (prev != "") printf("      %-32s %7d s\n", prev, $1 - prevts)
+            prev = $2; prevts = $1
+        }
+        { last = $1 }
+        END { if (prev != "") printf("      %-32s %7d s (to end)\n", prev, last - prevts) }
+    ' "$RETRAIN_TRACE"
+fi
+if [ -f "$RETRAIN_METRICS" ]; then
+    grep -E "Maximum resident set size|Elapsed \(wall clock\)|User time|System time" \
+        "$RETRAIN_METRICS" | sed 's/^/      /' || true
+fi
 
 # 4. Dynamic Test Directory Setup
 echo "[4/6] Organizing Test Directories..."
@@ -145,7 +213,7 @@ if [ -f "$RESULT_FILE" ]; then
     if [ "$LINE_COUNT" -gt 2 ]; then
         echo " -> SUCCESS: Found $LINE_COUNT lines in results. Validation passed!"
         echo " -> Executing backup and migration..."
-        
+
         # Portable same-filesystem test, shared by the DB-file (A) and organism-file (C) deploys.
         same_fs() { [ "$(df -P "$1" 2>/dev/null | awk 'NR==2{print $1}')" = "$(df -P "$2" 2>/dev/null | awk 'NR==2{print $1}')" ]; }
 
@@ -162,7 +230,7 @@ if [ -f "$RESULT_FILE" ]; then
             done
         else
             echo "   -> Different filesystem: copying DB files via rsync."
-        rsync -a "${TEST_DIR}/"cmash_db_* "${FINAL_DATA_DIR}/" || true
+            rsync -a "${TEST_DIR}/"cmash_db_* "${FINAL_DATA_DIR}/" || true
         fi
         
         # B. Record the trained-organism set as a lightweight MANIFEST (replaces the old
@@ -175,7 +243,7 @@ if [ -f "$RESULT_FILE" ]; then
         find "${DATA_DIR}/organism_files" -maxdepth 1 -type f -name '*.fna.gz' -printf '%f\n' 2>/dev/null | sort > "$MANIFEST" || true
         MANIFEST_COUNT=$(wc -l < "$MANIFEST" 2>/dev/null | tr -d ' ')
         echo "   -> Manifest: ${MANIFEST_COUNT:-0} organisms -> ${MANIFEST}"
-        
+
         # C. Deploy organisms to production -- ADAPTIVE & infra-independent:
         #      same filesystem  -> instant rename (mv): zero bytes copied, contention-immune
         #      different FS      -> rsync copy: portable fallback, always correct
@@ -204,10 +272,10 @@ if [ -f "$RESULT_FILE" ]; then
 
         if [ "$deployed" = false ]; then
             echo "   -> Different filesystem (or rename unavailable): deploying via rsync copy."
-        mkdir -p "${FINAL_DATA_DIR}/organism_files"
-        rsync -a --delete "${DATA_DIR}/organism_files/" "${FINAL_DATA_DIR}/organism_files/" || true
+            mkdir -p "${FINAL_DATA_DIR}/organism_files"
+            rsync -a --delete "${DATA_DIR}/organism_files/" "${FINAL_DATA_DIR}/organism_files/" || true
         fi
-        
+
         # D. Record what the LIVE production DB is now trained on (overwritten each run).
         find "${FINAL_DATA_DIR}/organism_files" -maxdepth 1 -type f -name '*.fna.gz' -printf '%f\n' 2>/dev/null | sort > "${FINAL_DATA_DIR}/trained_manifest.txt" || true
         

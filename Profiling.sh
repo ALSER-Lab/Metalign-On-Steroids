@@ -108,7 +108,50 @@ cd "${REPO_DIR}/scripts"
 
 RAW_OUTPUT="${OUTPUT_DIR}/results.tsv"
 
-python metalign.py --temp_dir "$TEMP_DIR" "$TARGET_INPUT" "${FINAL_DATA_DIR}" --keep_temp_files --threads "$NUM_THREADS" --output "$RAW_OUTPUT"
+# --- Metrics instrumentation (mirrors Retrain_On_Custom_Data.sh) ---
+# /usr/bin/time -v captures whole-run peak RSS + CPU% + wall clock for the profiling process
+# tree; a timestamped trace is written alongside. Per-step wall times are already printed by
+# select_db/map_and_profile ("[select_db] …", "[map_and_profile] …") and minimap2 reports its
+# own Peak RSS/CPU, so no per-stage awk is needed here. GNU 'time -v' is probed (BSD/busybox
+# time has no -v); timestamping prefers bash printf %(...)T, falling back to date(1).
+PROFILING_METRICS="${LOG_DIR}/${RUN_NAME}_profiling_metrics.txt"
+PROFILING_TRACE="${LOG_DIR}/${RUN_NAME}_profiling_trace.tsv"
+: > "$PROFILING_TRACE"
+echo " -> Peak RSS / wall clock -> ${PROFILING_METRICS}"
+echo " -> Timestamped stage trace -> ${PROFILING_TRACE}"
+
+TIME_CMD=()
+if /usr/bin/time -v true >/dev/null 2>&1; then
+    TIME_CMD=(/usr/bin/time -v -o "$PROFILING_METRICS")
+else
+    echo " -> WARNING: GNU 'time -v' unavailable; peak RSS will not be recorded. Wall timing unaffected."
+fi
+
+if printf -v _probe '%(%s)T' -1 2>/dev/null; then TS_FAST=1; else TS_FAST=0; fi
+
+PROFILING_START=$(date +%s)
+set +e
+"${TIME_CMD[@]}" python metalign.py --temp_dir "$TEMP_DIR" "$TARGET_INPUT" "${FINAL_DATA_DIR}" \
+    --keep_temp_files --threads "$NUM_THREADS" --output "$RAW_OUTPUT" 2>&1 \
+  | while IFS= read -r line; do
+        if [ "$TS_FAST" = 1 ]; then
+            printf -v _hms '%(%H:%M:%S)T' -1
+            printf -v _ts  '%(%s)T'       -1
+        else
+            _hms=$(date +%H:%M:%S); _ts=$(date +%s)
+        fi
+        printf '[%s] %s\n' "$_hms" "$line"
+        printf '%s\t%s\n' "$_ts" "$line" >&3
+    done 3>>"$PROFILING_TRACE"
+PROFILING_RC=${PIPESTATUS[0]}
+set -e
+PROFILING_ELAPSED=$(( $(date +%s) - PROFILING_START ))
+
+echo " -> Profiling exited ${PROFILING_RC} after ${PROFILING_ELAPSED}s ($(( PROFILING_ELAPSED / 60 )) min)."
+if [ -f "$PROFILING_METRICS" ]; then
+    grep -E "Maximum resident set size|Elapsed \(wall clock\)|Percent of CPU|User time|System time" \
+        "$PROFILING_METRICS" | sed 's/^/      /' || true
+fi
 
 echo " -> Cleaning up temporary files..."
 rm -rf "$TEMP_DIR"

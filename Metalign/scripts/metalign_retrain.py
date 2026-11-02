@@ -407,6 +407,24 @@ def build_prefilter_parallel(tst_file, out_bf, k_range, cores, mem_fraction=0.70
     else:
         n_shards = max(1, min(int(cores), total, max_by_mem))
 
+    # --- RAM-pin the prefilter scratch (standalone AND cluster): each shard's Bloom filter is
+    #     an mmap on the scratch dir, and random bit-sets to a DISK-backed mmap thrash via
+    #     writeback -- slow on local /tmp, catastrophic on a network FS (BeeGFS/Lustre). Under
+    #     Slurm you don't control which node (hence which /tmp) you land on, so pin scratch to
+    #     /dev/shm, which is ALWAYS local RAM -> node-independent, fast everywhere. Cap the
+    #     concurrent shard count to what /dev/shm holds; `max_by_mem` above already bounds it by
+    #     the Slurm/cgroup budget, so this never OOMs. If /dev/shm can't hold even one full-size
+    #     partial, fall through to the on-disk path below (original behavior). Skipped when the
+    #     user pinned METALIGN_PREFILTER_SHARDS or on an OOM-degrade retry (force_disk). ---
+    if not force_disk and not (env_shards and env_shards.isdigit()):
+        try:
+            if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
+                shm_cap = int(shutil.disk_usage("/dev/shm").free / (filter_bytes * 1.3))
+                if shm_cap >= 1:
+                    n_shards = max(1, min(n_shards, shm_cap))
+        except OSError:
+            pass
+
     # --- Scratch routing: prefer /dev/shm, but only if it can hold the partials (and the
     #     caller hasn't forced disk on an OOM-degrade retry). ---
     needed_scratch = filter_bytes * n_shards
@@ -632,6 +650,16 @@ def main():
         fuse_h5_shards(shards_dir, master_h5)
     print(f" -> Fusion completed in {time.time() - t_fuse:.1f}s.")
 
+    # Free the sketch shard set NOW, not at process exit. On a RAM disk it is tens of GB of
+    # /dev/shm; leaving it resident through the TST build and the (memory-heavy) prefilter
+    # starves them -- on a single ~128 GB node it evicts the mmap'd TST from page cache and
+    # forces prefilter scratch off /dev/shm onto disk, which was the standalone slowdown.
+    # This does NOT touch build_prefilter_parallel, so the big-RAM cluster path is unchanged
+    # (it just frees shm a little earlier); the exit-time purge below then no-ops.
+    if is_in_ram and os.path.isdir(shards_dir):
+        shutil.rmtree(shards_dir, ignore_errors=True)
+        print(f" -> Reclaimed RAM disk after fusion: purged sketch shards ({shards_dir}).")
+
     # B. Finalize TST (Self-Healing Generation via PATH resolution)
     dump_tst_script = os.path.join(args.scripts_dir, "MakeStreamingDNADatabase_DumpTST.py")
     orig_script = shutil.which("MakeStreamingDNADatabase.py")
@@ -640,10 +668,15 @@ def main():
         print("\n[FATAL ERROR] MakeStreamingDNADatabase.py not found in active Conda PATH!")
         sys.exit(1)
     
-    # Replicate developer TST dump modification dynamically
+    # Replicate developer TST dump modification dynamically. This variant reuses the already
+    # built .h5, so it comments out the sketching block (lines 77-90). We ALSO comment out any
+    # line that references `genome_sketches`: if the CMash file carries the optional
+    # `del genome_sketches` memory patch (added just past that range), leaving its `del` live
+    # would raise UnboundLocalError here, since the assignment above is now commented out. This
+    # makes DumpTST generation robust whether or not the CMash install is patched.
     with open(orig_script, 'r') as f_in, open(dump_tst_script, 'w') as f_out:
         for i, line in enumerate(f_in):
-            if 76 <= i <= 89:  # 0-indexed lines 77-90
+            if (76 <= i <= 89) or ('genome_sketches' in line):  # 0-indexed lines 77-90
                 f_out.write(f"# {line}")
             else:
                 f_out.write(line)
