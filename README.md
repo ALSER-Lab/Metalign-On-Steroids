@@ -1,4 +1,4 @@
-# Automated Metalign Pipeline
+# Metalign-On-Steroids
 
 A robust, HPC-ready wrapper for [Metalign](https://github.com/nlapier2/Metalign).
 This pipeline automates the end-to-end process of environment setup, database retraining, automated mock community validation, and high-throughput sequence profiling.
